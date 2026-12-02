@@ -1,0 +1,142 @@
+name: dd20877 isolated Linux validation
+
+on:
+  push:
+    branches: [codex/dd20877-linux-validation-20261202]
+    paths: [.github/workflows/dd20877-linux-validation.yml]
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: 89210c34e95c9d7cd80f63ae1d25c00d38b517f3
+  BASELINE_SHA: 879264b5f62c54ae569cc9b28af61d0b624d01db
+  BASE_SHA: b2fc81914fd7026cbddba74bc18a70c0aaa695ea
+  CANDIDATE_TREE: e1e81d77300ea65f4f7627de869f42e436acb604
+  TEST_FILE: tests/contrib/asgi/test_asgi.py
+  CASE_NAME: test_asgi_request_does_not_chain_to_previous_request_context
+
+jobs:
+  asgi:
+    if: github.repository == 'inchang-ing/dd-trace-py'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout exact signed candidate
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout exact regression baseline
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ env.BASELINE_SHA }}
+          path: baseline
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@cec208311dfd045dd5311c1add060b2062131d57
+        with:
+          version: '0.10.4'
+      - name: Verify source identity and select the official ASGI environment
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/dd20877-evidence"
+          mkdir -p "$evidence"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test "$(git -C candidate rev-parse 'HEAD^{tree}')" = "$CANDIDATE_TREE"
+          test "$(git -C baseline rev-parse HEAD)" = "$BASELINE_SHA"
+          test "$(git -C baseline diff --name-only "$BASE_SHA" HEAD)" = "$TEST_FILE"
+          test "$(git -C baseline rev-parse "HEAD:$TEST_FILE")" = "$(git -C candidate rev-parse "HEAD:$TEST_FILE")"
+          docker version > "$evidence/docker.txt"
+          for phase in baseline candidate; do
+            git -C "$phase" show -s --format=fuller HEAD > "$evidence/$phase-commit.txt"
+            (cd "$phase" && scripts/run-tests --list ddtrace/contrib/internal/asgi/middleware.py "$TEST_FILE") > "$evidence/$phase-environments.json"
+          done
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          evidence = Path(os.environ["RUNNER_TEMP"]) / "dd20877-evidence"
+          selected = {}
+          for phase in ("baseline", "candidate"):
+              suites = json.loads((evidence / f"{phase}-environments.json").read_text())["suites"]
+              rows = [r for s in suites if s["name"].split("::")[-1] == "asgi" for r in s["venvs"]
+                      if r["python_version"] == "3.12" and re.search(r"(?:^|, )asgiref(?:, |$)", r["packages"])]
+              assert len(rows) == 1, (phase, rows)
+              selected[phase] = rows[0]
+          env_hash = selected["candidate"]["hash"]
+          assert env_hash == selected["baseline"]["hash"]
+          lock = Path("candidate", "tests", "requirements_locks", f"{env_hash}.txt").read_bytes()
+          assert lock == Path("baseline", "tests", "requirements_locks", f"{env_hash}.txt").read_bytes()
+          selected["asgiref"] = re.search(rb"^asgiref==([^\s]+)", lock, re.M).group(1).decode()
+          (evidence / "selection.json").write_text(json.dumps(selected, indent=2))
+          print(json.dumps(selected, indent=2))
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              print(f"ENV_HASH={env_hash}", file=env)
+              print(f"ASGIREF_VERSION={selected['asgiref']}", file=env)
+          PY
+      - name: Run the unchanged regression on baseline and candidate
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/dd20877-evidence"
+          for phase in baseline candidate; do
+            cd "$GITHUB_WORKSPACE/$phase"
+            mkdir -p .cache/dd20877-evidence
+            set +e
+            scripts/run-tests -r --venv "$ENV_HASH" -- -vv -k "$CASE_NAME" --junitxml=.cache/dd20877-evidence/regression.xml 2>&1 | tee "$evidence/$phase-regression.log"
+            result=${PIPESTATUS[0]}
+            set -e
+            echo "$result" > "$evidence/$phase-exit-code.txt"
+            cp .cache/dd20877-evidence/regression.xml "$evidence/$phase-regression.xml"
+            scripts/ddtest env DD_TRACE_ENABLED=false DD_INSTRUMENTATION_TELEMETRY_ENABLED=false ".cache/test-environments/$ENV_HASH/bin/python" -c 'import asgiref,ddtrace,sys; from pathlib import Path; from ddtrace.contrib.internal.asgi import middleware; from ddtrace.internal import core; root=Path("/home/bits/project"); assert asgiref.__version__==sys.argv[1]; print(sys.version,asgiref.__version__); paths=[Path(m.__file__).resolve() for m in (ddtrace, middleware, core)]; print(*paths,sep="\n"); assert all(p.is_relative_to(root) for p in paths)' "$ASGIREF_VERSION" 2>&1 | tee "$evidence/$phase-source-imports.log"
+            git diff --exit-code
+          done
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          evidence = Path(os.environ["RUNNER_TEMP"]) / "dd20877-evidence"
+          for phase, expected_code in (("baseline", "1"), ("candidate", "0")):
+              assert (evidence / f"{phase}-exit-code.txt").read_text().strip() == expected_code
+              tests = list(ET.parse(evidence / f"{phase}-regression.xml").iter("testcase"))
+              assert len(tests) == 1 and tests[0].get("name") == os.environ["CASE_NAME"]
+              case = tests[0]
+              assert case.find("error") is None and case.find("skipped") is None
+              failure = case.find("failure")
+              if phase == "baseline":
+                  assert failure is not None and "[1, 2, 3, 4, 5]" in (failure.text or ""), ET.tostring(case)
+                  print("Baseline failed at the expected ASGI request-chain depth assertion.")
+              else:
+                  assert failure is None, ET.tostring(case)
+                  print("Exact signed candidate passed the ASGI request-chain regression.")
+          PY
+      - name: Run the affected ASGI suite and measure coverage
+        if: ${{ !cancelled() && env.ENV_HASH != '' }}
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/dd20877-evidence"
+          mkdir -p .cache/dd20877-evidence
+          set +e
+          scripts/run-tests --venv "$ENV_HASH" -- -q --cov=ddtrace.contrib.internal.asgi.middleware --cov=ddtrace.internal.core --cov-branch --cov-report=term-missing --junitxml=.cache/dd20877-evidence/affected.xml 2>&1 | tee "$evidence/candidate-asgi-suite.log"
+          result=${PIPESTATUS[0]}
+          set -e
+          echo "$result" > "$evidence/candidate-suite-exit-code.txt"
+          cp .cache/dd20877-evidence/affected.xml "$evidence/candidate-asgi-suite.xml"
+          git diff --exit-code
+          exit "$result"
+      - name: Upload logs and JUnit results
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: dd20877-asgi-linux
+          path: ${{ runner.temp }}/dd20877-evidence
+          retention-days: 7
